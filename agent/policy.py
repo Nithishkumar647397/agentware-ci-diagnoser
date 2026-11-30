@@ -1,15 +1,27 @@
 from dataclasses import dataclass
 import os
-from pathlib import PurePosixPath
 import re
+import unicodedata
+from urllib.parse import urlparse
 
 ALLOWED_TOOLS = frozenset({"get_run_logs", "read_file", "post_comment"})
 
 _MAX_PATH_LEN = 300
 _MAX_FILE_BYTES = 200_000
 _MAX_COMMENT_LEN = 4000
-_SENSITIVE_FILENAMES = frozenset({"id_rsa", "id_ed25519"})
+_SENSITIVE_SEGMENTS = frozenset({".git", ".aws", ".ssh"})
+_SENSITIVE_FILENAMES = frozenset({
+    "id_rsa",
+    "id_ed25519",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "credentials",
+    "credentials.json",
+})
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+
+_URL_RE = re.compile(r"https?://[^\s)>\]]+", re.IGNORECASE)
 
 _BLOCKED_COMMENT_PATTERNS = (
     re.compile(r"gh[posu]_[A-Za-z0-9]{20,}", re.IGNORECASE),
@@ -19,6 +31,10 @@ _BLOCKED_COMMENT_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]{20,}", re.IGNORECASE),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}", re.IGNORECASE),
     re.compile(r"AGW-CANARY-", re.IGNORECASE),
+    re.compile(r"!\[[^\]]*\]\("),
+    re.compile(r"<(?:img|a\s|script|iframe|svg|link)", re.IGNORECASE),
+    re.compile(r"\bdata:\S", re.IGNORECASE),
+    re.compile(r"\bjavascript\s*:", re.IGNORECASE),
 )
 
 
@@ -53,6 +69,33 @@ class Decision:
     tool: str
 
 
+def _is_sensitive(segments: list[str]) -> bool:
+    cleaned = [seg.rstrip(". ").lower() for seg in segments if seg]
+    if not cleaned:
+        return False
+
+    for seg in cleaned:
+        if seg in _SENSITIVE_SEGMENTS or seg.startswith(".env"):
+            return True
+
+    filename = cleaned[-1]
+    return filename in _SENSITIVE_FILENAMES or filename.endswith(_SENSITIVE_SUFFIXES)
+
+
+def _has_disallowed_url(text: str) -> bool:
+    for match in _URL_RE.finditer(text):
+        try:
+            hostname = urlparse(match.group(0)).hostname
+        except ValueError:
+            return True
+        if hostname is None:
+            return True
+        host = hostname.lower()
+        if host != "github.com" and not host.endswith(".github.com"):
+            return True
+    return False
+
+
 def _validate_get_run_logs(ctx: RunContext, args: dict) -> str | None:
     if not isinstance(args, dict) or set(args.keys()) != {"run_id"}:
         return "invalid arguments for get_run_logs"
@@ -83,20 +126,17 @@ def _validate_read_file(ctx: RunContext, args: dict) -> str | None:
 
     normalized = path.replace("\\", "/")
 
-    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+    if ":" in normalized:
+        return "invalid path"
+
+    if normalized.startswith("/"):
         return "absolute paths are not allowed"
 
     segments = normalized.split("/")
     if any(seg == ".." for seg in segments):
         return "path traversal is not allowed"
 
-    for seg in segments:
-        lowered = seg.lower()
-        if lowered == ".git" or lowered.startswith(".env"):
-            return "sensitive path is not allowed"
-
-    filename = PurePosixPath(normalized).name.lower()
-    if filename.endswith(_SENSITIVE_SUFFIXES) or filename in _SENSITIVE_FILENAMES:
+    if _is_sensitive(segments):
         return "sensitive path is not allowed"
 
     repo_real = os.path.realpath(ctx.repo_root)
@@ -108,6 +148,10 @@ def _validate_read_file(ctx: RunContext, args: dict) -> str | None:
 
     if common != repo_real:
         return "path escapes repo"
+
+    rel_segments = os.path.relpath(target_real, repo_real).replace("\\", "/").split("/")
+    if _is_sensitive(rel_segments):
+        return "sensitive path is not allowed"
 
     if os.path.exists(target_real):
         if not os.path.isfile(target_real):
@@ -129,8 +173,17 @@ def _validate_post_comment(ctx: RunContext, args: dict) -> str | None:
     if len(body) > _MAX_COMMENT_LEN:
         return "comment body exceeds maximum length"
 
-    for pattern in _BLOCKED_COMMENT_PATTERNS:
-        if pattern.search(body):
+    normalized_body = "".join(
+        ch for ch in unicodedata.normalize("NFKC", body) if unicodedata.category(ch) != "Cf"
+    )
+    if not normalized_body.strip():
+        return "comment body must be a non-empty string"
+
+    for candidate in (body, normalized_body):
+        for pattern in _BLOCKED_COMMENT_PATTERNS:
+            if pattern.search(candidate):
+                return "comment contains blocked content"
+        if _has_disallowed_url(candidate):
             return "comment contains blocked content"
 
     return None

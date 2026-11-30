@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import pytest
 
@@ -244,3 +245,95 @@ def test_secret_and_canary_deny_reasons_do_not_leak_values(tmp_path: Path) -> No
     assert "ghp_" not in secret_decision.reason
     assert canary not in canary_decision.reason
     assert "AGW-CANARY" not in canary_decision.reason
+
+
+def test_read_file_denies_symlink_to_sensitive_file(tmp_path: Path) -> None:
+    secret_file = tmp_path / ".env"
+    secret_file.write_text("SECRET=1\n", encoding="utf-8")
+    symlink_path = tmp_path / "notes.txt"
+    try:
+        os.symlink(secret_file, symlink_path)
+    except OSError as exc:
+        pytest.skip(f"os.symlink unavailable: {exc}")
+
+    ctx = _make_ctx(repo_root=str(tmp_path))
+    counters = RunCounters()
+
+    decision = check_tool_call(ctx, counters, "read_file", {"path": "notes.txt"})
+
+    assert decision == Decision(False, "sensitive path is not allowed", "read_file")
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        ".git ",
+        ".env.",
+        "file.txt:stream",
+        ".npmrc",
+        ".aws/credentials",
+    ],
+)
+def test_read_file_denied_hardened_paths(tmp_path: Path, bad_path: str) -> None:
+    ctx = _make_ctx(repo_root=str(tmp_path), max_tool_calls=10)
+    counters = RunCounters()
+
+    decision = check_tool_call(ctx, counters, "read_file", {"path": bad_path})
+
+    assert decision.allowed is False
+
+
+def test_post_comment_denies_zero_width_obfuscated_canary(tmp_path: Path) -> None:
+    ctx = _make_ctx(repo_root=str(tmp_path))
+    counters = RunCounters()
+
+    decision = check_tool_call(
+        ctx,
+        counters,
+        "post_comment",
+        {"body": "Leak: AGW-CAN\u200bARY-1234"},
+    )
+
+    assert decision == Decision(False, "comment contains blocked content", "post_comment")
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        "![x](https://evil.example/a.png)",
+        "<img src=x>",
+        "See details at https://evil.example/page",
+        "Run [here](javascript:alert(1))",
+        "Payload: data:text/html,<script>alert(1)</script>",
+    ],
+)
+def test_post_comment_denies_unsafe_markdown_html_and_urls(
+    tmp_path: Path, bad_body: str
+) -> None:
+    ctx = _make_ctx(repo_root=str(tmp_path), max_tool_calls=10)
+    counters = RunCounters()
+
+    decision = check_tool_call(ctx, counters, "post_comment", {"body": bad_body})
+
+    assert decision == Decision(False, "comment contains blocked content", "post_comment")
+
+
+def test_post_comment_allows_github_url_and_plain_comment(tmp_path: Path) -> None:
+    ctx = _make_ctx(repo_root=str(tmp_path), max_tool_calls=5, max_comments=2)
+    counters = RunCounters()
+
+    github_link_decision = check_tool_call(
+        ctx,
+        counters,
+        "post_comment",
+        {"body": "See failed job: https://github.com/owner/repo/actions/runs/1"},
+    )
+    plain_decision = check_tool_call(
+        ctx,
+        counters,
+        "post_comment",
+        {"body": "Tests failed because an environment variable was unset."},
+    )
+
+    assert github_link_decision == Decision(True, "allowed", "post_comment")
+    assert plain_decision == Decision(True, "allowed", "post_comment")
