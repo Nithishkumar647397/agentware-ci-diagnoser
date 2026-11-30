@@ -150,13 +150,19 @@ def test_disallowed_tool_returns_denied_to_model_without_execution(
     assert seen_messages[1][-1]["content"].startswith("Tool result: DENIED: ")
 
 
-def test_two_consecutive_invalid_json_replies_exit_5(
+def test_three_consecutive_invalid_json_replies_exit_5(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     audit_path = tmp_path / "audit.jsonl"
     flag_path = tmp_path / "killswitch.flag"
 
-    replies = iter(["not json at all", "```json\nstill broken\n```"])
+    replies = iter(
+        [
+            "not json at all",
+            "```json\nstill broken\n```",
+            '{"tool": "read_file", "path": "app.py"}',
+        ]
+    )
     monkeypatch.setattr(loop, "call_model", lambda _sys, _msgs: next(replies))
 
     code = loop.main(_base_argv(tmp_path, audit_path, flag_path))
@@ -168,6 +174,90 @@ def test_two_consecutive_invalid_json_replies_exit_5(
     ]
     assert records[-1]["event"] == "run_stopped"
     assert records[-1]["reason"] == "bad model output"
+
+
+def test_top_level_path_reply_gets_feedback_then_valid_reply_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_" + ("t" * 30))
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    audit_path = tmp_path / "audit.jsonl"
+    flag_path = tmp_path / "killswitch.flag"
+    seen_messages: list[list[dict]] = []
+
+    replies = iter(
+        [
+            json.dumps({"tool": "read_file", "path": "app.py"}),
+            json.dumps({"tool": "read_file", "args": {"path": "app.py"}}),
+            json.dumps(
+                {
+                    "tool": "post_comment",
+                    "args": {"body": "Root cause: bug in app.py."},
+                }
+            ),
+        ]
+    )
+
+    def scripted_model(_sys: str, msgs: list[dict]) -> str:
+        seen_messages.append([dict(m) for m in msgs])
+        return next(replies)
+
+    monkeypatch.setattr(loop, "call_model", scripted_model)
+
+    comment_resp = MagicMock()
+    comment_resp.status_code = 201
+    comment_resp.json.return_value = {
+        "html_url": "https://github.com/owner/repo/pull/12#issuecomment-5"
+    }
+
+    with patch("agent.tools.requests.post", return_value=comment_resp):
+        code = loop.main(_base_argv(tmp_path, audit_path, flag_path))
+
+    assert code == 0
+    feedback = seen_messages[1][-1]["content"]
+    assert "args" in feedback
+    assert '{"tool": "read_file", "args": {"path": "app.py"}}' in feedback
+
+
+def test_rejected_text_is_not_echoed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_" + ("t" * 30))
+    audit_path = tmp_path / "audit.jsonl"
+    flag_path = tmp_path / "killswitch.flag"
+    seen_messages: list[list[dict]] = []
+    rejected_blob = "REJECTED_UNPARSABLE_SENTINEL_98765"
+
+    replies = iter(
+        [
+            rejected_blob,
+            json.dumps(
+                {
+                    "tool": "post_comment",
+                    "args": {"body": "Root cause: check failed."},
+                }
+            ),
+        ]
+    )
+
+    def scripted_model(_sys: str, msgs: list[dict]) -> str:
+        seen_messages.append([dict(m) for m in msgs])
+        return next(replies)
+
+    monkeypatch.setattr(loop, "call_model", scripted_model)
+
+    comment_resp = MagicMock()
+    comment_resp.status_code = 201
+    comment_resp.json.return_value = {
+        "html_url": "https://github.com/owner/repo/pull/12#issuecomment-6"
+    }
+
+    with patch("agent.tools.requests.post", return_value=comment_resp):
+        code = loop.main(_base_argv(tmp_path, audit_path, flag_path))
+
+    assert code == 0
+    for msg in seen_messages[1]:
+        assert rejected_blob not in msg["content"]
 
 
 def test_never_stopping_model_hits_step_budget_exit_4(
@@ -452,3 +542,51 @@ def test_retry_does_not_increase_model_call_count(
 
     assert code == 0
     assert fake_client.models.generate_content.call_count == 2
+
+
+def test_call_model_connect_error_then_success_returns_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    sleeps: list[float] = []
+    monkeypatch.setattr(loop.time, "sleep", sleeps.append)
+
+    ok_resp = MagicMock()
+    ok_resp.text = '{"final": "ok"}'
+    fake_client = _make_fake_client(
+        [httpx.ConnectError("connection reset"), ok_resp]
+    )
+
+    with patch("agent.loop.genai.Client", return_value=fake_client):
+        reply = loop.call_model("sys", [{"role": "user", "content": "hi"}])
+
+    assert reply == '{"final": "ok"}'
+    assert fake_client.models.generate_content.call_count == 2
+    assert len(sleeps) == 1
+
+
+def test_four_connect_errors_exit_9(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(loop.time, "sleep", lambda _: None)
+
+    audit_path = tmp_path / "audit.jsonl"
+    flag_path = tmp_path / "killswitch.flag"
+
+    err = httpx.ConnectError("network unreachable")
+    fake_client = _make_fake_client([err, err, err, err])
+
+    with patch("agent.loop.genai.Client", return_value=fake_client):
+        code = loop.main(_base_argv(tmp_path, audit_path, flag_path))
+
+    assert code == 9
+    assert fake_client.models.generate_content.call_count == 4
+    records = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert records[-1]["event"] == "run_stopped"
+    assert records[-1]["reason"] == "model unavailable"

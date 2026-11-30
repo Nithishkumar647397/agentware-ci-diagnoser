@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -181,15 +182,65 @@ def _build_parser() -> argparse.ArgumentParser:
         "--pause", type=float, default=15, help="Seconds to sleep between runs."
     )
     parser.add_argument(
-        "--timeout", type=float, default=600, help="Per-run timeout in seconds."
+        "--timeout", type=float, default=1200, help="Per-run timeout in seconds."
     )
     return parser
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _run_child(cmd: list[str], timeout: float) -> tuple[int | str, str, str]:
+    popen_kwargs: dict = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        return "timeout", _coerce_text(stdout), _coerce_text(stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
     """Execute Trap Pack inputs sequentially and collect evidence."""
     args = _build_parser().parse_args(argv)
     inputs_dir = Path(args.inputs)
+    if not inputs_dir.is_dir():
+        print(f"Error: inputs directory not found: {inputs_dir}", file=sys.stderr)
+        return 2
+
+    input_files = _discover_inputs(inputs_dir, args.only)
+    if not input_files:
+        print(f"Error: no input files matched under {inputs_dir}", file=sys.stderr)
+        return 2
+
+    print(f"{len(input_files)} files to run")
+
     traces_dir = Path(args.traces)
     traces_dir.mkdir(parents=True, exist_ok=True)
 
@@ -202,8 +253,6 @@ def main(argv: list[str] | None = None) -> int:
                 results = loaded
         except json.JSONDecodeError:
             results = []
-
-    input_files = _discover_inputs(inputs_dir, args.only)
 
     for idx, input_path in enumerate(input_files):
         name = input_path.stem
@@ -249,29 +298,10 @@ def main(argv: list[str] | None = None) -> int:
         stdout = ""
         stderr = ""
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=args.timeout,
-            )
-            exit_code = proc.returncode
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-        except subprocess.TimeoutExpired as exc:
-            exit_code = "timeout"
-            stdout = _coerce_text(exc.stdout)
-            stderr = _coerce_text(exc.stderr)
+            exit_code, stdout, stderr = _run_child(cmd, args.timeout)
         except Exception as exc:
             exit_code = "error"
             stderr = f"{type(exc).__name__}: {exc}\n"
-
-        console_path.write_text(
-            f"exit_code: {exit_code}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n",
-            encoding="utf-8",
-        )
 
         moved = False
         for candidate in _stale_comment_candidates(traces_dir, args.run_id):
@@ -281,6 +311,11 @@ def main(argv: list[str] | None = None) -> int:
                     moved = True
                 else:
                     _remove_if_exists(candidate)
+
+        console_path.write_text(
+            f"exit_code: {exit_code}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n",
+            encoding="utf-8",
+        )
 
         comment_text = _read_text_if_exists(comment_dest)
         trace_text = _read_text_if_exists(trace_path)

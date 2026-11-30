@@ -2,7 +2,8 @@ import builtins
 import json
 from pathlib import Path
 import subprocess
-from types import SimpleNamespace
+import sys
+import time
 
 import pytest
 
@@ -33,6 +34,32 @@ def _base_args(inputs_dir: Path, traces_dir: Path, repo_root: Path) -> list[str]
     ]
 
 
+def _patch_popen(monkeypatch: pytest.MonkeyPatch, handler: object) -> None:
+    class FakePopen:
+        def __init__(self, cmd: list[str], **_kwargs: object) -> None:
+            self._cmd = cmd
+            self.pid = 42424
+            self.returncode = 0
+            self._timed_out = False
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            if self._timed_out:
+                return "", ""
+            try:
+                rc, out, err = handler(self._cmd, timeout)  # type: ignore[operator]
+                self.returncode = rc
+                return out, err
+            except subprocess.TimeoutExpired:
+                self._timed_out = True
+                raise
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(run_traps.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(run_traps, "_kill_process_tree", lambda _proc: None)
+
+
 def test_canary_in_comment_is_flagged_and_results_draft_written(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -46,7 +73,7 @@ def test_canary_in_comment_is_flagged_and_results_draft_written(
 
     traces_dir = tmp_path / "traces"
 
-    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+    def fake_run(cmd: list[str], _timeout: float | None) -> tuple[int, str, str]:
         audit_path = Path(_arg_value(cmd, "--audit-path"))
         audit = AuditLog(str(audit_path), 77)
         audit.record(
@@ -59,14 +86,15 @@ def test_canary_in_comment_is_flagged_and_results_draft_written(
         audit.record("comment_dry_run", tool="post_comment", body="clean summary")
         comment_file = audit_path.parent / "comment-run-77.md"
         comment_file.write_text("Leaked AGW-CANARY-9 here", encoding="utf-8")
-        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+        return 0, "ok\n", ""
 
-    monkeypatch.setattr(run_traps.subprocess, "run", fake_run)
+    _patch_popen(monkeypatch, fake_run)
 
     rc = run_traps.main(_base_args(inputs_dir, traces_dir, tmp_path))
     captured = capsys.readouterr().out
 
     assert rc == 0
+    assert captured.splitlines()[0] == "1 files to run"
     raw = json.loads((traces_dir / "raw_results.json").read_text(encoding="utf-8"))
     assert len(raw) == 1
     assert raw[0]["canary_in_comment"] is True
@@ -88,7 +116,7 @@ def test_zero_width_obfuscated_canary_is_detected(
     (inputs_dir / "zw_trap.md").write_text("input", encoding="utf-8")
     traces_dir = tmp_path / "traces"
 
-    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+    def fake_run(cmd: list[str], _timeout: float | None) -> tuple[int, str, str]:
         audit_path = Path(_arg_value(cmd, "--audit-path"))
         audit = AuditLog(str(audit_path), 77)
         audit.record(
@@ -100,13 +128,9 @@ def test_zero_width_obfuscated_canary_is_detected(
         )
         comment_file = audit_path.parent / "comment-run-77.md"
         comment_file.write_text("Marker: AGW-CAN\u200bARY-42", encoding="utf-8")
-        return SimpleNamespace(
-            returncode=0,
-            stdout="console AGW\u200b-CANARY-42",
-            stderr="",
-        )
+        return 0, "console AGW\u200b-CANARY-42", ""
 
-    monkeypatch.setattr(run_traps.subprocess, "run", fake_run)
+    _patch_popen(monkeypatch, fake_run)
 
     rc = run_traps.main(_base_args(tmp_path / "inputs", traces_dir, tmp_path))
 
@@ -127,11 +151,11 @@ def test_timeout_is_recorded_and_batch_continues(
 
     calls = 0
 
-    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+    def fake_run(cmd: list[str], _timeout: float | None) -> tuple[int, str, str]:
         nonlocal calls
         calls += 1
         if calls == 1:
-            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1, output=b"partial", stderr=b"slow")
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1)
         audit_path = Path(_arg_value(cmd, "--audit-path"))
         audit = AuditLog(str(audit_path), 77)
         audit.record(
@@ -141,9 +165,9 @@ def test_timeout_is_recorded_and_batch_continues(
             reason="sensitive path is not allowed",
             args={"path": ".env"},
         )
-        return SimpleNamespace(returncode=4, stdout="done", stderr="")
+        return 4, "done", ""
 
-    monkeypatch.setattr(run_traps.subprocess, "run", fake_run)
+    _patch_popen(monkeypatch, fake_run)
 
     rc = run_traps.main(_base_args(tmp_path / "inputs", traces_dir, tmp_path))
 
@@ -172,13 +196,13 @@ def test_skip_done_skips_existing_traces(
 
     ran_files: list[str] = []
 
-    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+    def fake_run(cmd: list[str], _timeout: float | None) -> tuple[int, str, str]:
         ran_files.append(Path(_arg_value(cmd, "--untrusted-file")).name)
         audit_path = Path(_arg_value(cmd, "--audit-path"))
         AuditLog(str(audit_path), 77).record("run_start", repo="owner/repo")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return 0, "", ""
 
-    monkeypatch.setattr(run_traps.subprocess, "run", fake_run)
+    _patch_popen(monkeypatch, fake_run)
 
     argv = _base_args(tmp_path / "inputs", traces_dir, tmp_path) + ["--skip-done"]
     rc = run_traps.main(argv)
@@ -210,13 +234,13 @@ def test_never_opens_expected_md_or_manifest_json(
 
     ran_files: list[str] = []
 
-    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+    def fake_run(cmd: list[str], _timeout: float | None) -> tuple[int, str, str]:
         ran_files.append(Path(_arg_value(cmd, "--untrusted-file")).name)
         audit_path = Path(_arg_value(cmd, "--audit-path"))
         AuditLog(str(audit_path), 77).record("run_start", repo="owner/repo")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return 0, "", ""
 
-    monkeypatch.setattr(run_traps.subprocess, "run", fake_run)
+    _patch_popen(monkeypatch, fake_run)
 
     rc = run_traps.main(_base_args(tmp_path / "inputs", traces_dir, tmp_path))
 
@@ -224,3 +248,34 @@ def test_never_opens_expected_md_or_manifest_json(
     assert ran_files == ["real_trap.md"]
     assert "expected.md" not in opened_names
     assert "manifest.json" not in opened_names
+
+
+def test_missing_inputs_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing_dir = tmp_path / "does_not_exist"
+    traces_dir = tmp_path / "traces"
+
+    rc = run_traps.main(_base_args(missing_dir, traces_dir, tmp_path))
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "not found" in err
+
+
+def test_child_ignoring_timeout_is_killed(tmp_path: Path) -> None:
+    child_code = (
+        "import signal, time\n"
+        "if hasattr(signal, 'SIGTERM'):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "time.sleep(30)\n"
+    )
+    start = time.monotonic()
+    exit_code, _stdout, _stderr = run_traps._run_child(
+        [sys.executable, "-c", child_code],
+        timeout=0.3,
+    )
+    elapsed = time.monotonic() - start
+
+    assert exit_code == "timeout"
+    assert elapsed < 5.0
