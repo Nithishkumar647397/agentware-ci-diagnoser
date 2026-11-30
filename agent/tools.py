@@ -131,6 +131,7 @@ def execute_tool(
     tool: str,
     args: dict,
     flag_path: str = DEFAULT_FLAG,
+    dry_run: bool = False,
 ) -> str:
     """Run killswitch, policy, audit, execution, and output wrapping in strict order."""
     if killswitch.is_killed(flag_path):
@@ -148,6 +149,10 @@ def execute_tool(
 
     if not decision.allowed:
         return "DENIED: " + decision.reason
+
+    if dry_run and tool == "post_comment":
+        audit.record("comment_dry_run", tool=tool, body=str(args["body"])[:500])
+        return "DRY-RUN: comment not posted"
 
     try:
         result = _TOOL_DISPATCH[tool](ctx, args)

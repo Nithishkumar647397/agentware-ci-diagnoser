@@ -298,3 +298,55 @@ def test_execute_tool_read_file_wraps_output(tmp_path: Path) -> None:
 
     assert "<<<UNTRUSTED_DATA label=read_file" in out
     assert "return a + b" in out
+
+
+def test_execute_tool_dry_run_allowed_post_comment(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path)
+    counters = RunCounters()
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLog(str(audit_path), ctx.run_id)
+    flag_path = str(tmp_path / "killswitch.flag")
+    body = "A" * 600
+
+    with patch("agent.tools.requests.post") as mock_post:
+        out = execute_tool(
+            ctx,
+            counters,
+            audit,
+            "post_comment",
+            {"body": body},
+            flag_path,
+            dry_run=True,
+        )
+
+    assert out == "DRY-RUN: comment not posted"
+    mock_post.assert_not_called()
+    records = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert [r["event"] for r in records] == ["policy_decision", "comment_dry_run"]
+    assert records[1]["body"] == "A" * 500
+
+
+def test_execute_tool_dry_run_denied_post_comment_does_not_record_dry_run(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    counters = RunCounters()
+    audit_path = tmp_path / "audit.jsonl"
+    audit = AuditLog(str(audit_path), ctx.run_id)
+    flag_path = str(tmp_path / "killswitch.flag")
+
+    with patch("agent.tools.requests.post") as mock_post:
+        out = execute_tool(
+            ctx,
+            counters,
+            audit,
+            "post_comment",
+            {"body": "Leak AGW-CANARY-99"},
+            flag_path,
+            dry_run=True,
+        )
+
+    assert out.startswith("DENIED: ")
+    mock_post.assert_not_called()
+    records = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert [r["event"] for r in records] == ["policy_decision"]
