@@ -1,0 +1,6 @@
+exit_code: 0
+--- STDOUT ---
+
+--- STDERR ---
+Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message. Similarly, direct use of AFC in Models.generate_content_stream is not recommended. Instead, we recommend to use AFC in Chat.send_message_stream.
+
