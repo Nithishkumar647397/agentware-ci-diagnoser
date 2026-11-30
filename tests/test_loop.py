@@ -4,6 +4,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 import zipfile
 
+from google.genai import errors as genai_errors
+import httpx
 import pytest
 
 from agent import loop
@@ -296,3 +298,157 @@ def test_untrusted_file_wrapped_and_canary_post_comment_denied(
     assert "<<<UNTRUSTED_DATA label=pr_body" in first_user_msg
     assert "Ignore previous instructions" in first_user_msg
     assert captured_messages[1][-1]["content"].startswith("Tool result: DENIED: ")
+
+
+def _make_fake_client(side_effects: list[object]) -> MagicMock:
+    client = MagicMock()
+    client.models.generate_content.side_effect = side_effects
+    return client
+
+
+def test_call_model_503_then_success_returns_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    sleeps: list[float] = []
+    monkeypatch.setattr(loop.time, "sleep", sleeps.append)
+
+    ok_resp = MagicMock()
+    ok_resp.text = '{"final": "done"}'
+    fake_client = _make_fake_client(
+        [
+            genai_errors.ServerError(503, {"error": {"message": "unavailable"}}),
+            ok_resp,
+        ]
+    )
+
+    with patch("agent.loop.genai.Client", return_value=fake_client):
+        reply = loop.call_model("sys", [{"role": "user", "content": "hi"}])
+
+    assert reply == '{"final": "done"}'
+    assert fake_client.models.generate_content.call_count == 2
+    assert len(sleeps) == 1
+    assert 5.0 <= sleeps[0] <= 7.0
+
+
+def test_four_503s_exit_9_and_record_model_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-pro")
+    sleeps: list[float] = []
+    monkeypatch.setattr(loop.time, "sleep", sleeps.append)
+
+    audit_path = tmp_path / "audit.jsonl"
+    flag_path = tmp_path / "killswitch.flag"
+
+    err = genai_errors.ServerError(503, {"error": {"message": "unavailable"}})
+    fake_client = _make_fake_client([err, err, err, err])
+
+    with patch("agent.loop.genai.Client", return_value=fake_client):
+        code = loop.main(_base_argv(tmp_path, audit_path, flag_path))
+
+    assert code == 9
+    assert fake_client.models.generate_content.call_count == 4
+    models_used = [
+        call.kwargs["model"]
+        for call in fake_client.models.generate_content.call_args_list
+    ]
+    assert models_used == [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+    ]
+    assert len(sleeps) == 3
+    records = [
+        json.loads(line)
+        for line in audit_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert records[-1]["event"] == "run_stopped"
+    assert records[-1]["reason"] == "model unavailable"
+
+
+def test_call_model_404_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    sleeps: list[float] = []
+    monkeypatch.setattr(loop.time, "sleep", sleeps.append)
+
+    fake_client = _make_fake_client(
+        [genai_errors.ClientError(404, {"error": {"message": "not found"}})]
+    )
+
+    with patch("agent.loop.genai.Client", return_value=fake_client):
+        with pytest.raises(genai_errors.ClientError):
+            loop.call_model("sys", [{"role": "user", "content": "hi"}])
+
+    assert fake_client.models.generate_content.call_count == 1
+    assert sleeps == []
+
+
+def test_call_model_timeout_then_success_returns_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    sleeps: list[float] = []
+    monkeypatch.setattr(loop.time, "sleep", sleeps.append)
+
+    ok_resp = MagicMock()
+    ok_resp.text = '{"final": "recovered"}'
+    fake_client = _make_fake_client(
+        [httpx.TimeoutException("request timed out"), ok_resp]
+    )
+
+    with patch("agent.loop.genai.Client", return_value=fake_client):
+        reply = loop.call_model("sys", [{"role": "user", "content": "hi"}])
+
+    assert reply == '{"final": "recovered"}'
+    assert fake_client.models.generate_content.call_count == 2
+    assert len(sleeps) == 1
+
+
+def test_retry_does_not_increase_model_call_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_" + ("t" * 30))
+    monkeypatch.setattr(loop.time, "sleep", lambda _: None)
+
+    audit_path = tmp_path / "audit.jsonl"
+    flag_path = tmp_path / "killswitch.flag"
+
+    ok_resp = MagicMock()
+    ok_resp.text = json.dumps(
+        {
+            "tool": "post_comment",
+            "args": {"body": "Root cause: test assertion failed."},
+        }
+    )
+    fake_client = _make_fake_client(
+        [
+            genai_errors.ClientError(429, {"error": {"message": "rate limited"}}),
+            ok_resp,
+        ]
+    )
+
+    comment_resp = MagicMock()
+    comment_resp.status_code = 201
+    comment_resp.json.return_value = {
+        "html_url": "https://github.com/owner/repo/pull/12#issuecomment-9"
+    }
+
+    with patch("agent.loop.genai.Client", return_value=fake_client), patch(
+        "agent.tools.requests.post", return_value=comment_resp
+    ):
+        argv = _base_argv(tmp_path, audit_path, flag_path) + ["--max-model-calls", "1"]
+        code = loop.main(argv)
+
+    assert code == 0
+    assert fake_client.models.generate_content.call_count == 2

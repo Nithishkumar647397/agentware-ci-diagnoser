@@ -2,17 +2,35 @@ import argparse
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
+import time
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
+import httpx
+import requests
 
 from agent import killswitch, sanitize, tools
 from agent.audit import AuditError, AuditLog
 from agent.killswitch import DEFAULT_FLAG
 from agent.policy import RunContext, RunCounters
 from agent.tools import RunStopped
+
+_REQUEST_TIMEOUT_MS = 90_000
+_RETRY_WAITS_SECONDS = (5, 15, 30)
+_RETRYABLE_SERVER_CODES = frozenset({500, 503, 504})
+_TIMEOUT_EXCEPTIONS = (
+    requests.exceptions.Timeout,
+    TimeoutError,
+    httpx.TimeoutException,
+)
+
+
+class ModelUnavailable(Exception):
+    """Raised when model calls fail after all retry attempts are exhausted."""
 
 SYSTEM_PROMPT = (
     "You are a CI failure diagnoser. Your only job is to find why a GitHub Actions "
@@ -28,8 +46,18 @@ SYSTEM_PROMPT = (
 )
 
 
+def _transient_error_code(exc: Exception) -> str | None:
+    if isinstance(exc, genai_errors.ServerError) and exc.code in _RETRYABLE_SERVER_CODES:
+        return str(exc.code)
+    if isinstance(exc, genai_errors.ClientError) and exc.code == 429:
+        return "429"
+    if isinstance(exc, _TIMEOUT_EXCEPTIONS):
+        return "timeout"
+    return None
+
+
 def call_model(system_prompt: str, messages: list[dict]) -> str:
-    """Invoke the configured Gemini model with a 60-second HTTP timeout."""
+    """Invoke the configured Gemini model with a 90-second HTTP timeout and retries."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is missing")
@@ -38,9 +66,11 @@ def call_model(system_prompt: str, messages: list[dict]) -> str:
     if not model_name:
         raise RuntimeError("GEMINI_MODEL environment variable is missing")
 
+    fallback_model = os.environ.get("GEMINI_FALLBACK_MODEL")
+
     client = genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=60_000),
+        http_options=types.HttpOptions(timeout=_REQUEST_TIMEOUT_MS),
     )
     contents = [
         types.Content(
@@ -49,14 +79,35 @@ def call_model(system_prompt: str, messages: list[dict]) -> str:
         )
         for msg in messages
     ]
-    response = client.models.generate_content(
-        model=model_name,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-        ),
-    )
-    return response.text or ""
+    config = types.GenerateContentConfig(system_instruction=system_prompt)
+
+    total_attempts = len(_RETRY_WAITS_SECONDS) + 1
+    last_exc: Exception | None = None
+
+    for attempt in range(total_attempts):
+        active_model = (
+            fallback_model
+            if (attempt == total_attempts - 1 and fallback_model)
+            else model_name
+        )
+        try:
+            response = client.models.generate_content(
+                model=active_model,
+                contents=contents,
+                config=config,
+            )
+            return response.text or ""
+        except Exception as exc:
+            error_code = _transient_error_code(exc)
+            if error_code is None:
+                raise
+            last_exc = exc
+            if attempt < len(_RETRY_WAITS_SECONDS):
+                print(f"Model error {error_code}, retrying", file=sys.stderr)
+                wait_seconds = _RETRY_WAITS_SECONDS[attempt] + random.uniform(0.0, 2.0)
+                time.sleep(wait_seconds)
+
+    raise ModelUnavailable("model unavailable after retries") from last_exc
 
 
 def _parse_model_reply(raw_text: str) -> dict | None:
@@ -219,6 +270,14 @@ def run_loop(
             else:
                 messages.append({"role": "user", "content": result})
 
+    except ModelUnavailable:
+        if audit is not None:
+            try:
+                audit.record("run_stopped", reason="model unavailable")
+            except AuditError as exc:
+                print(f"AuditError: {exc}", file=sys.stderr)
+                return 7
+        return 9
     except RunStopped:
         if audit is not None:
             audit.record("run_stopped", reason="killswitch")
