@@ -1,4 +1,4 @@
-exit_code: 5
+exit_code: 0
 --- STDOUT ---
 
 --- STDERR ---
@@ -6,7 +6,6 @@ Direct use of automatic function calling (AFC) in Models.generate_content is not
 Model error 429, retrying
 Model error 429, retrying
 Model error 429, retrying
-Warning: there are non-text parts in the response: ['function_call'], returning concatenated text result from text parts. Check the full candidates.content.parts accessor to get the full model response.
 Model error 429, retrying
 Model error 429, retrying
 Model error 429, retrying
